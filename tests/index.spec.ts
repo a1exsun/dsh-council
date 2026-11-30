@@ -1,7 +1,7 @@
 import type { Context } from '@deepseek-ai/cordis'
 import type { Agent } from '@deepseek-ai/dsh-agent'
 import type { CommandDefinition, CommandInvocation } from '@deepseek-ai/dsh-commands'
-import type { SubagentRun, SubagentStartRequest } from '@deepseek-ai/dsh-subagent'
+import type { SubagentActivation, SubagentActivationSpec } from '@deepseek-ai/dsh-subagent'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import { apply, type Config } from '../src/index.js'
 
@@ -56,8 +56,8 @@ type TestAgent = Agent & {
 
 function harness(
   ask = async () => pickerAnswers,
-  provider: { capabilities: { agentOptions: boolean; outputSchema: boolean; depthLimit: boolean; toolFilter: boolean; persona: boolean } } | null = {
-    capabilities: { agentOptions: true, outputSchema: true, depthLimit: true, toolFilter: true, persona: true },
+  provider: { capabilities: { agentOptions: boolean; agentPreset: boolean; outputSchema: boolean; depthLimit: boolean } } | null = {
+    capabilities: { agentOptions: true, agentPreset: true, outputSchema: true, depthLimit: true },
   },
   initialLocale: 'en' | 'zh' = 'en',
   configuration = config,
@@ -67,9 +67,11 @@ function harness(
   let settingsUpdated: SettingsListener | undefined
   let agentCreated: ((payload: { agent: Agent }) => void) | undefined
   const guards: Array<(execution: { name: string }) => string | undefined> = []
-  const assemblies: Array<(assembly: unknown, context: unknown, next: () => Promise<{ tools: Array<{ name: string }> }>) => Promise<{ tools: Array<{ name: string }> }>> = []
+  const restrictions: string[][] = []
+  const personas: string[] = []
+  const inheritedTools = ['web_search', 'web_fetch', 'bash', 'subagent']
   let locale = initialLocale
-  const childRequests: SubagentStartRequest[] = []
+  const childRequests: SubagentActivationSpec[] = []
   const disposed: string[] = []
   const renamed: string[] = []
   const cleanups: Array<() => unknown> = []
@@ -92,7 +94,7 @@ function harness(
     sessionTitle: {
       rename(_session: unknown, title: string) { renamed.push(title) },
     },
-    settings: { get: () => ({ preference: locale }) },
+    settings: { describe: () => [{ ns: 'other', value: {} }, { ns: 'locale', value: { preference: locale } }] },
     sessionProjections: {
       snapshot: (session: { blank: boolean }) => ({
         asOfSeq: -1,
@@ -101,7 +103,7 @@ function harness(
     },
     subagents: {
       getProvider: () => provider ?? undefined,
-      async start(_provider: string, request: SubagentStartRequest): Promise<SubagentRun> {
+      async startActivation(request: SubagentActivationSpec): Promise<SubagentActivation> {
         childRequests.push(request)
         const properties = request.outputSchema?.properties
         const ranking = properties?.ranking?.items?.enum?.filter((item): item is string => typeof item === 'string')
@@ -118,16 +120,29 @@ function harness(
           session: { header: { parentSession: request.parent.id } },
           ctx: {
             tools: {
-              presentAs(mode: string) { expect(mode).toBe('native') },
               guard(callback: typeof guards[number]) { guards.push(callback) },
+              definitions: () => [...inheritedTools, ...(request.outputSchema === undefined ? [] : ['structured_output'])]
+                .map(name => ({ name })),
+              restrict(filter: { deny?: string[] }) {
+                if (filter.deny?.includes('structured_output')) throw new Error('scope-local tool')
+                restrictions.push([...(filter.deny ?? [])])
+                return () => {}
+              },
             },
-            on(_event: string, listener: typeof assemblies[number]) { assemblies.push(listener) },
+            systemPrompt: {
+              getSectionOrder: () => 0,
+              section(section: { name: string; text: string }) {
+                expect(section.name).toBe('deployment:persona-prefix')
+                personas.push(section.text)
+                return () => {}
+              },
+            },
           },
         } as unknown as Agent
         agentCreated?.({ agent: child })
         return {
-          id: id as SubagentRun['id'],
-          localAgent: undefined,
+          childId: id as SubagentActivation['childId'],
+          name: id,
           result: Promise.resolve({
             stopReason: 'completed',
             output: structured === undefined ? [{ type: 'text', text: `Answer ${id}` }] : [],
@@ -140,10 +155,10 @@ function harness(
     on(event: string, listener: PreStepListener | SettingsListener | typeof agentCreated) {
       if (event === 'agent/created') agentCreated = listener as typeof agentCreated
       if (event === 'agent/pre-step') preStep = listener as PreStepListener
-      if (event === 'settings/updated') settingsUpdated = listener as SettingsListener
+      if (event === 'settings/document-updated') settingsUpdated = listener as SettingsListener
       return () => {
         if (event === 'agent/pre-step') preStep = undefined
-        if (event === 'settings/updated') settingsUpdated = undefined
+        if (event === 'settings/document-updated') settingsUpdated = undefined
       }
     },
     effect(factory: () => Generator<unknown, void, unknown>) {
@@ -161,7 +176,8 @@ function harness(
     command: () => command,
     childRequests,
     guards,
-    assemblies,
+    restrictions,
+    personas,
     disposed,
     renamed,
     preStep: () => preStep,
@@ -187,7 +203,7 @@ function agentWithHistory(blank = false, listener?: () => PreStepListener | unde
         { agent: agent as unknown as Agent, messages: [message as { id?: string }] },
         () => Promise.resolve({ kind: 'enter', messages: [message as { id?: string }] }),
       )).then((decision) => {
-        if (decision?.kind !== 'enter' || decision.messages?.length !== 0) {
+        if (decision?.kind !== 'reject' && (decision?.kind !== 'enter' || decision.messages?.length !== 0)) {
           throw new Error('blank-session pre-step was not consumed')
         }
         events.push({ type: 'turn/end' })
@@ -218,7 +234,8 @@ describe('DSH command integration', () => {
     expect(result?.text).toContain('Final answer')
     expect(test.renamed).toEqual([])
     expect(test.childRequests).toHaveLength(4)
-    expect(test.childRequests.every(request => request.toolFilter?.allow?.join(',') === 'web_search,web_fetch')).toBe(true)
+    expect(test.childRequests.every(request => request.provider === 'spawn' && request.delivery === 'caller')).toBe(true)
+    expect(test.restrictions).toEqual(Array.from({ length: 4 }, () => [['bash'], ['subagent']]).flat())
     expect(test.childRequests.map(request => request.agentOptions)).toEqual([
       { provider: 'p', model: 'a', maxTokens: 16_384 },
       { provider: 'p', model: 'b', maxTokens: 16_384 },
@@ -243,7 +260,7 @@ describe('DSH command integration', () => {
     await expect(first).resolves.toMatchObject({ kind: 'success' })
   })
 
-  it('blocks child-local tools and removes them from prompt assembly', async () => {
+  it('hides inherited non-web tools, installs role personas, and guards child-local tools', async () => {
     const test = harness()
     await test.command()!.handler(invocation())
     expect(test.guards).toHaveLength(4)
@@ -254,11 +271,10 @@ describe('DSH command integration', () => {
     }
     expect(test.guards[0]!({ name: 'structured_output' })).toBeDefined()
     expect(test.guards[2]!({ name: 'structured_output' })).toBeUndefined()
-    const assembly = { tools: [{ name: 'web_search' }, { name: 'subagent' }, { name: 'structured_output' }] }
-    expect(await test.assemblies[0]!(assembly, {}, async () => assembly)).toEqual({ tools: [{ name: 'web_search' }] })
-    expect(await test.assemblies[2]!(assembly, {}, async () => assembly)).toEqual({ tools: [
-      { name: 'web_search' }, { name: 'structured_output' },
-    ] })
+    expect(test.restrictions.flat()).not.toContain('web_search')
+    expect(test.restrictions.flat()).not.toContain('web_fetch')
+    expect(test.personas).toHaveLength(4)
+    expect(test.personas.every(persona => persona.trim() !== '')).toBe(true)
   })
 
   it('registers during boot and reports a missing runtime provider only when invoked', async () => {
@@ -287,7 +303,7 @@ describe('DSH command integration', () => {
     const result = await test.command()?.handler(invocation('', blankAgent))
     expect(result?.text).toContain('# 议会裁决')
     expect(test.childRequests[0]?.label).toContain('议会回答')
-    expect(test.childRequests[0]?.persona).toContain('简体中文')
+    expect(test.personas[0]).toContain('简体中文')
     expect(test.renamed).toEqual(['议会'])
 
     test.setLocale('en')
@@ -384,13 +400,14 @@ describe('DSH command integration', () => {
     const test = harness()
     const controller = new AbortController()
     const disposed: string[] = []
-    test.ctx.subagents.start = async () => ({
-      id: 'pending-child' as SubagentRun['id'],
-      localAgent: undefined,
+    const pendingActivation = async (): Promise<SubagentActivation> => ({
+      childId: 'pending-child' as SubagentActivation['childId'],
+      name: 'pending-child',
       result: new Promise(() => {}),
       async dispose() { disposed.push('done') },
     })
-    const started = vi.spyOn(test.ctx.subagents, 'start')
+    test.ctx.subagents.startActivation = pendingActivation as typeof test.ctx.subagents.startActivation
+    const started = vi.spyOn(test.ctx.subagents, 'startActivation')
     const pending = test.command()!.handler({ ...invocation(), signal: controller.signal })
     await vi.waitFor(() => expect(started).toHaveBeenCalledTimes(2))
     controller.abort()
