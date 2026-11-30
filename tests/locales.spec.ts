@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest'
-import { copyForSettings, localeCopies, localeFromSettings } from '../src/locales.js'
+import { copyForHost, copyForSettings, getLocale, localeCopies, localeFromSettings } from '../src/locales.js'
 import { answerPrompt, renderCouncilResult } from '../src/protocol.js'
 import { parseSelection, selectionQuestions } from '../src/council.js'
 import type { CouncilResult, ModelDirectory, ModelRef } from '../src/types.js'
@@ -22,6 +22,30 @@ describe('DSH locale mapping', () => {
     expect(localeFromSettings({ preference: 'ja' })).toBe('en')
     expect(localeFromSettings(undefined)).toBe('en')
     expect(copyForSettings({ preference: 'zh' })).toBe(localeCopies.zh)
+  })
+
+  it('reads the Language entry from the DSH 0.2 settings forms service and never throws', () => {
+    const forms = (preference?: string) => ({
+      settings: { describe: () => [{ ns: 'llm-deepseek', value: {} }, { ns: 'locale', value: preference === undefined ? {} : { preference } }] },
+    })
+    expect(getLocale(forms('zh'))).toBe('zh')
+    expect(getLocale(forms('zh-CN'))).toBe('zh')
+    expect(getLocale(forms('zh_Hans'))).toBe('zh')
+    expect(getLocale(forms('en'))).toBe('en')
+    expect(getLocale(forms())).toBe('en')
+    expect(copyForHost(forms('zh'))).toBe(localeCopies.zh)
+    expect(copyForHost(forms('en'))).toBe(localeCopies.en)
+    // Missing or unexpected surfaces fall back to English.
+    expect(getLocale(undefined)).toBe('en')
+    expect(getLocale({})).toBe('en')
+    expect(getLocale({ settings: {} })).toBe('en')
+    expect(getLocale({ settings: { describe: () => [] } })).toBe('en')
+    expect(getLocale({ settings: { describe: () => 'unexpected' } })).toBe('en')
+    expect(getLocale({ settings: { describe: () => { throw new Error('no config editor') } } })).toBe('en')
+    expect(getLocale(Object.defineProperty({}, 'settings', { get() { throw new Error('not injected') } }))).toBe('en')
+    // The removed pre-0.1.7 getter is never called.
+    const legacyGet = () => { throw new TypeError('ctx.settings.get is not a function') }
+    expect(getLocale({ settings: { get: legacyGet } })).toBe('en')
   })
 
   it('localizes the complete selection flow and model-facing language instruction', () => {

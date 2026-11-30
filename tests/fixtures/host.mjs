@@ -3,7 +3,7 @@ import { writeFileSync } from 'node:fs'
 import { createUserMessage, LlmAdapter } from '@deepseek-ai/dsh-llm'
 
 export const name = 'council-smoke'
-export const inject = ['commands', 'agents', 'agentPresets', 'llm', 'settings', 'sessions', 'sessionPersistence', 'sessionProjections', 'userQuestions', 'subagents']
+export const inject = ['commands', 'tools', 'agents', 'agentPresets', 'llm', 'settings', 'sessions', 'sessionPersistence', 'sessionProjections', 'userQuestions', 'subagents']
 const calls = []
 const guardChecks = []
 let forbiddenExecutions = 0
@@ -50,19 +50,25 @@ export function apply(ctx) {
   ctx.on('session/event', (_session, event) => {
     if (event.type === 'turn/end' && event.data.reason.kind === 'error') process.stderr.write(`${JSON.stringify(event)}\n`)
   }, { global: true })
+  // DSH 0.2.x: a globally registered non-web tool must be hidden from Council
+  // children by restriction and still denied if a child calls it anyway.
+  const schema = { type: 'object', additionalProperties: false, properties: {}, required: [] }
+  ctx.tools.register({
+    name: 'council_forbidden_probe', description: 'Verify that inherited tools cannot bypass Council.',
+    parameters: schema,
+    output: { schema, render: () => [] },
+    async execute() { forbiddenExecutions += 1; return {} },
+  })
   ctx.on('agent/created', ({ agent }) => {
     if (!agent.session.header.parentSession?.startsWith('session-council-host-')) return
-    const schema = { type: 'object', additionalProperties: false, properties: {}, required: [] }
-    agent.ctx.tools.register({
-      name: 'council_forbidden_probe', description: 'Verify that child-local tools cannot bypass Council.',
-      parameters: schema,
-      output: { schema, render: () => [] },
-      async execute() { forbiddenExecutions += 1; return {} },
-    })
+    const callId = `guard-${guardChecks.length}`
     guardChecks.push(agent.ctx.tools.execute({
-      name: 'council_forbidden_probe', arguments: {}, agent,
-      callId: `guard-${guardChecks.length}`, signal: new AbortController().signal,
-    }).then(result => assert.equal(result.isError, true)))
+      calls: [{ type: 'tool-call', id: callId, name: 'council_forbidden_probe', arguments: '{}' }],
+      agent, signal: new AbortController().signal,
+    }).then(({ results }) => {
+      assert.equal(results.length, 1)
+      assert.equal(results[0].result.isError, true)
+    }))
   }, { global: true })
   ctx.llm.registerAdapter(['council-test'], new TestAdapter())
   ctx.on('user-questions/request', async ({ questions }) => {
@@ -105,7 +111,10 @@ export function apply(ctx) {
       assert.equal(events.filter(event => event.type === 'step/start').length, stepsBefore, 'Unexpected parent model completion')
       await ctx.sessions.flush(agent.session)
       await handle.dispose()
-      const reloaded = await ctx.sessionPersistence.load(agent.id)
+      // DSH 0.2.x: persistence exposes handles instead of `load(id)`.
+      const stored = await ctx.sessionPersistence.open(agent.id, 'read')
+      let reloaded
+      try { reloaded = await stored.read() } finally { await stored.close() }
       assert(reloaded.events.some(event => event.type === 'command/done' && event.data.text?.includes('HOST_VERIFIED_FINAL')), 'Final result must survive cold reload')
     }
     await Promise.all(guardChecks)
