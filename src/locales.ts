@@ -144,7 +144,7 @@ const en: CouncilCopy = {
   duplicateModel: role => `${role} cannot contain duplicate models.`,
   unavailableCatalogs: providers => `These provider catalogs could not be read and are unavailable for selection: ${providers.join(', ')}`,
   providerMissing: provider => `subagent provider "${provider}" is not registered`,
-  providerCapabilities: provider => `subagent provider "${provider}" must use fresh context and support model selection, personas, tool filtering, and structured output`,
+  providerCapabilities: provider => `subagent provider "${provider}" must use fresh context and support model selection and structured output`,
   childStopped: reason => `child stopped with ${reason}`,
   failed: reason => `Council failed: ${reason}`,
   averageRank: (value, votes) => `average rank ${value.toFixed(2)}, ${votes} vote${votes === 1 ? '' : 's'}`,
@@ -241,7 +241,7 @@ const zh: CouncilCopy = {
   duplicateModel: role => `${role}不能包含重复模型。`,
   unavailableCatalogs: providers => `以下 provider 目录读取失败，未列入选择：${providers.join('、')}`,
   providerMissing: provider => `子代理 provider“${provider}”尚未注册`,
-  providerCapabilities: provider => `子代理 provider“${provider}”必须使用全新上下文，并支持模型选择、persona、工具过滤和结构化输出`,
+  providerCapabilities: provider => `子代理 provider“${provider}”必须使用全新上下文，并支持模型选择和结构化输出`,
   childStopped: reason => `子代理以 ${{
     completed: '已完成',
     aborted: '已中止',
@@ -278,14 +278,62 @@ const zh: CouncilCopy = {
   ].join('\n\n'),
 }
 
+/** Profile entry id of DSH's Language plugin (`@deepseek-ai/dsh-client-locale`) in the shipped Web/Desktop bundle. */
+export const LOCALE_ENTRY_ID = 'locale'
+
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === 'object' && value !== null && !Array.isArray(value)
+}
+
+/** Map a BCP 47-style language preference (`zh`, `zh-CN`, `zh_Hans`, …) to the copy we ship. */
+export function localeFromPreference(preference: unknown): CouncilLocale {
+  return typeof preference === 'string' && /^zh(?:[-_]|$)/i.test(preference.trim()) ? 'zh' : 'en'
+}
+
+/** Read `{ preference }` from a Language settings value; anything else is English. */
 export function localeFromSettings(value: unknown): CouncilLocale {
-  if (typeof value !== 'object' || value === null || Array.isArray(value)) return 'en'
-  const preference = (value as Record<string, unknown>).preference
-  return typeof preference === 'string' && /^zh(?:-|$)/i.test(preference) ? 'zh' : 'en'
+  return isRecord(value) ? localeFromPreference(value.preference) : 'en'
+}
+
+/**
+ * Resolve DSH's Language preference without throwing.
+ *
+ * DSH 0.2.x replaced the old `ctx.settings.get(namespace)` provider with the
+ * `SettingsForms` service: `ctx.settings.describe()` returns one descriptor per
+ * profile entry, and the Language plugin's entry (`locale`) carries
+ * `{ preference }` as its live value. When the service, the method, or the
+ * entry is missing, or the preference is unset (follow the browser), the
+ * Council falls back to English.
+ * @param host - the plugin context, or anything shaped like `{ settings }`.
+ * @returns `zh` for a Chinese preference, otherwise `en`.
+ */
+export function getLocale(host: unknown): CouncilLocale {
+  try {
+    if (!isRecord(host) && typeof host !== 'function') return 'en'
+    const settings = (host as { settings?: unknown }).settings
+    if (typeof settings !== 'object' || settings === null) return 'en'
+    const describe = (settings as { describe?: unknown }).describe
+    if (typeof describe !== 'function') return 'en'
+    const forms: unknown = describe.call(settings)
+    if (!Array.isArray(forms)) return 'en'
+    const entry: unknown = forms.find(form => isRecord(form) && String(form.ns) === LOCALE_ENTRY_ID)
+    return isRecord(entry) ? localeFromSettings(entry.value) : 'en'
+  } catch {
+    return 'en'
+  }
+}
+
+export function copyForLocale(locale: CouncilLocale): CouncilCopy {
+  return locale === 'zh' ? zh : en
 }
 
 export function copyForSettings(value: unknown): CouncilCopy {
-  return localeFromSettings(value) === 'zh' ? zh : en
+  return copyForLocale(localeFromSettings(value))
+}
+
+/** Copy for the host's current Language preference; never throws. */
+export function copyForHost(host: unknown): CouncilCopy {
+  return copyForLocale(getLocale(host))
 }
 
 export const localeCopies = { en, zh } as const

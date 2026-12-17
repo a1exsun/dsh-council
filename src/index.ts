@@ -7,9 +7,9 @@ import { createUserMessage, type ContentBlock } from '@deepseek-ai/dsh-llm'
 import type {} from '@deepseek-ai/dsh-session-projection'
 import type {} from '@deepseek-ai/dsh-session-title'
 import type {} from '@deepseek-ai/dsh-settings'
-import type {} from '@deepseek-ai/dsh-system-prompt'
+import { PERSONA_PREFIX_SECTION } from '@deepseek-ai/dsh-system-prompt'
 import type {} from '@deepseek-ai/dsh-tools'
-import type { SubagentResult, SubagentRun } from '@deepseek-ai/dsh-subagent'
+import type { SubagentActivation, SubagentResult } from '@deepseek-ai/dsh-subagent'
 import type { AskUserQuestionItem } from '@deepseek-ai/dsh-user-questions'
 import { abortable, withDeadline } from './async.js'
 import {
@@ -22,11 +22,20 @@ import {
   type CouncilQuestion,
   type CouncilRuntime,
 } from './council.js'
-import { copyForSettings, type CouncilCopy } from './locales.js'
+import { copyForHost, LOCALE_ENTRY_ID, type CouncilCopy } from './locales.js'
 import { renderCouncilResult, renderFailureAudit } from './protocol.js'
 import type { CatalogFailure, ModelDirectory, ModelRef } from './types.js'
 
 export const name = 'dsh-council'
+
+/** Producer-declared message source; DSH session format V4 rejects the retired `{ kind: 'plugin' }` wrapper. */
+export const MESSAGE_SOURCE_KIND = 'dsh-council'
+
+declare module '@deepseek-ai/dsh-llm' {
+  interface MessageSourceMap {
+    'dsh-council': { kind: 'dsh-council' }
+  }
+}
 export const inject = [
   'commands',
   'llm',
@@ -35,6 +44,7 @@ export const inject = [
   'sessionTitle',
   'settings',
   'subagents',
+  'systemPrompt',
   'tools',
 ]
 
@@ -82,7 +92,7 @@ async function retainBlankCommandSession(
 ): Promise<void> {
   const message = createUserMessage({
     content: [],
-    source: { kind: 'plugin', plugin: name },
+    source: { kind: MESSAGE_SOURCE_KIND },
   })
   const retention: BlankRetention = { messageId: String(message.id), consumed: false }
   const agentId = String(agent.id)
@@ -168,7 +178,7 @@ function questionsForDsh(questions: readonly CouncilQuestion[]): AskUserQuestion
   }))
 }
 
-async function settleRun(run: SubagentRun, signal: AbortSignal): Promise<ChildOutcome> {
+async function settleRun(run: SubagentActivation, signal: AbortSignal): Promise<ChildOutcome> {
   try {
     const result = await abortable(run.result, signal)
     signal.throwIfAborted()
@@ -177,10 +187,30 @@ async function settleRun(run: SubagentRun, signal: AbortSignal): Promise<ChildOu
       text: textOf(result),
       ...(result.structured === undefined ? {} : { structured: result.structured }),
       ...(result.diagnostic === undefined ? {} : { diagnostic: result.diagnostic }),
-      childId: String(run.id),
+      childId: String(run.childId),
     }
   } finally {
     await run.dispose()
+  }
+}
+
+/**
+ * Names of the tools a child currently sees. DSH 0.2.2 exposes
+ * `tools.definitions(scope)`; the 0.2.3 prereleases rename it to
+ * `tools.getAll(scope)`. Unknown shapes yield no names (the guard still applies).
+ */
+function visibleToolNames(agent: Agent): string[] {
+  try {
+    const tools = agent.ctx.tools as unknown as {
+      definitions?: (scope: Agent) => Iterable<{ name: string }>
+      getAll?: (scope: Agent) => Iterable<{ name: string }>
+    }
+    const list = typeof tools.definitions === 'function'
+      ? tools.definitions(agent)
+      : typeof tools.getAll === 'function' ? tools.getAll(agent) : []
+    return Array.from(list, tool => tool.name)
+  } catch {
+    return []
   }
 }
 
@@ -197,18 +227,21 @@ function runtimeFor(ctx: Context, parent: Agent, config: Config, copy: CouncilCo
     },
     async runChild(request: ChildRequest) {
       request.signal.throwIfAborted()
-      const run = await childStarts.run({ parent, request, copy }, () => ctx.subagents.start(config.subagentProvider, {
+      // DSH 0.2.x: `start()` is provider-internal; callers use managed activations.
+      // Persona and tool filtering are no longer start options, so the
+      // `agent/created` listener below installs them in the child's own scope.
+      const run = await childStarts.run({ parent, request, copy }, () => ctx.subagents.startActivation({
+        provider: config.subagentProvider,
         label: request.label,
         prompt: [{ type: 'text', text: request.prompt }],
         parent,
         signal: request.signal,
+        delivery: 'caller',
         agentOptions: {
           provider: request.model.provider,
           model: request.model.model,
           maxTokens: request.maxTokens,
         },
-        persona: request.persona,
-        toolFilter: { allow: WEB_TOOLS },
         ...(request.outputSchema === undefined ? {} : { outputSchema: request.outputSchema }),
       }))
       return settleRun(run, request.signal)
@@ -239,8 +272,6 @@ async function executeCouncil(
     }
     if (provider.inheritsParentContext
       || !provider.capabilities.agentOptions
-      || !provider.capabilities.toolFilter
-      || !provider.capabilities.persona
       || !provider.capabilities.outputSchema) {
       throw new Error(copy.providerCapabilities(config.subagentProvider))
     }
@@ -295,19 +326,30 @@ export function apply(ctx: Context, config: Config): void {
   const blankRetentions = new Map<string, BlankRetention>()
   const lifecycle = new AbortController()
   const childStarts = new AsyncLocalStorage<ChildStart>()
-  // DSH's restriction preserves child-local registrations (including its
-  // delegation tool). Install a final guard before the child receives its prompt.
+  // `agent/created` runs after the child joined its parent's preset and before
+  // its first step. Install the role persona, hide every inherited non-web tool
+  // from the model, and add a final guard: restrictions cannot touch the
+  // child's own registrations (e.g. a delegation tool), the guard denies them.
   ctx.on('agent/created', ({ agent }) => {
     const start = childStarts.getStore()
     if (start === undefined || agent.session.header.parentSession !== start.parent.id) return
     const allowed = new Set<string>(WEB_TOOLS)
     if (start.request.outputSchema !== undefined) allowed.add('structured_output')
-    agent.ctx.tools.presentAs('native')
     agent.ctx.tools.guard(execution => allowed.has(execution.name) ? undefined : start.copy.toolDenied)
-    agent.ctx.on('system-prompt/assemble', async (_assembly, _context, next) => {
-      const assembly = await next()
-      return { ...assembly, tools: assembly.tools.filter(tool => allowed.has(tool.name)) }
-    }, { prepend: true })
+    agent.ctx.systemPrompt.section({
+      name: PERSONA_PREFIX_SECTION,
+      order: agent.ctx.systemPrompt.getSectionOrder('DEPLOYMENT_PERSONA_PREFIX'),
+      text: start.request.persona,
+      interpolate: false,
+    })
+    for (const toolName of visibleToolNames(agent)) {
+      if (allowed.has(toolName)) continue
+      try {
+        agent.ctx.tools.restrict({ deny: [toolName] })
+      } catch {
+        // Scope-local registrations cannot be restricted; the guard above denies them.
+      }
+    }
   }, { global: true })
   // A root listener is required: preset-scoped listeners added after Agent
   // creation do not join the already-mounted pre-step chain.
@@ -316,10 +358,14 @@ export function apply(ctx: Context, config: Config): void {
     if (retention === undefined) return next()
     // A marker-only turn must not acquire synthetic prompt/skill messages:
     // those would turn session retention into an unintended model request.
+    // DSH 0.2.x context plugins (e.g. time context) append messages even to an
+    // empty `enter` decision, so reject the step instead: the turn is still
+    // opened (the Session stops being blank) but no model request is made and
+    // the empty marker is never committed.
     if (messages.length === 1 && String(messages[0]?.id) === retention.messageId) {
       retention.consumed = true
       blankRetentions.delete(String(agent.id))
-      return { kind: 'enter', messages: [] }
+      return { kind: 'reject' }
     }
     const decision = await next()
     if (decision.kind === 'reject') return decision
@@ -329,7 +375,7 @@ export function apply(ctx: Context, config: Config): void {
     return { ...decision, messages: decision.messages.filter(message => String(message.id) !== retention.messageId) }
   }, { global: true, prepend: true })
   const handler = (invocation: CommandInvocation): Promise<CommandResult> => {
-    const copy = copyForSettings(ctx.settings.get('locale'))
+    const copy = copyForHost(ctx)
     const agentId = String(invocation.agent.id)
     if (activeAgents.has(agentId)) {
       return Promise.resolve({ kind: 'error', text: copy.alreadyRunning })
@@ -353,7 +399,7 @@ export function apply(ctx: Context, config: Config): void {
     let disposeCommand = (): void => {}
     const registerCommand = (): void => {
       disposeCommand()
-      const copy = copyForSettings(ctx.settings.get('locale'))
+      const copy = copyForHost(ctx)
       disposeCommand = ctx.commands.register({
         name: 'council',
         description: copy.commandDescription,
@@ -362,8 +408,9 @@ export function apply(ctx: Context, config: Config): void {
       })
     }
     registerCommand()
-    const disposeLocaleWatch = ctx.on('settings/updated', (namespace) => {
-      if (String(namespace) === 'locale') registerCommand()
+    // DSH 0.2.x emits `settings/document-updated` when a profile entry's form values change.
+    const disposeLocaleWatch = ctx.on('settings/document-updated', (namespace) => {
+      if (String(namespace) === LOCALE_ENTRY_ID) registerCommand()
     })
     yield () => {
       disposeLocaleWatch()
