@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict'
-import { execFileSync, spawnSync } from 'node:child_process'
+import { spawnSync } from 'node:child_process'
 import { mkdtempSync, copyFileSync, writeFileSync, readFileSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
@@ -22,12 +22,17 @@ try {
   assert(packed.files.some(file => file.path === 'cordis.patch.yml'))
   assert(!packed.files.some(file => /(?:tests|scripts|node_modules)\//.test(file.path)))
   writeFileSync(join(temporary, 'package.json'), JSON.stringify({ private: true, type: 'module' }))
-  // Resolve the actual latest host on every smoke run, independent of the development lockfile.
-  const version = execFileSync(npm, ['view', '@deepseek-ai/dsh@latest', 'version'], { encoding: 'utf8', timeout: 30_000 }).trim()
+  const version = process.env.DSH_HOST_VERSION ?? '0.3.0-rc.3'
+  assert(['0.2.2-rc.5', '0.3.0-rc.3'].includes(version))
   process.stdout.write(`Testing packed plugin against DSH ${version}\n`)
-  run(npm, ['install', '--no-audit', '--no-fund', `@deepseek-ai/dsh@${version}`])
+  run(npm, ['install', '--ignore-scripts', '--no-audit', '--no-fund', `@deepseek-ai/dsh@${version}`])
   const bin = join(temporary, 'node_modules/@deepseek-ai/dsh/lib/bin.js')
-  const environment = { ...process.env, DSH_HOME: join(temporary, 'home'), DSH_TELEMETRY_DISABLED: '1' }
+  // Never expose configured provider credentials or the user's profile to the host.
+  const environment = {
+    PATH: process.env.PATH, HOME: temporary, TMPDIR: temporary,
+    DSH_HOME: join(temporary, 'home'), DSH_TELEMETRY_DISABLED: '1',
+    npm_config_ignore_scripts: 'true',
+  }
   run(process.execPath, [bin, 'plugin', '--profile', 'web', 'add', join(temporary, packed.filename)], { env: environment })
   const profile = JSON.parse(readFileSync(join(environment.DSH_HOME, 'profiles/web/package.json'), 'utf8'))
   assert(profile.dependencies[manifest.name], 'The scoped package must be installed into the profile')
@@ -40,10 +45,10 @@ try {
   assert(output.includes('COUNCIL_HOST_OK'), output)
   const report = JSON.parse(readFileSync(join(temporary, 'report.json'), 'utf8'))
   assert.equal(report.calls, 8)
-  assert.equal(report.guardChecks, 8)
+  assert.equal(report.guardChecks, 16)
   assert.deepEqual(report.locales, ['en', 'zh'])
   assert.equal(report.coldReloads, 2)
-  process.stdout.write(`Host smoke passed: ${report.calls} real child model requests, ${report.guardChecks} denied out-of-scope tool calls, English + Chinese, persisted command results.\n`)
+  process.stdout.write(`Host smoke passed: ${report.calls} child requests to the test adapter, ${report.guardChecks} denied out-of-scope tool calls, English + Chinese, persisted command results.\n`)
 } finally {
   // Only this script's unique temporary directory is removed.
   rmSync(temporary, { recursive: true, force: true })

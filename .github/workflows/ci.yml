@@ -27,7 +27,13 @@ jobs:
       - run: pnpm peers check
       - run: git diff --exit-code
 
-  latest-dsh:
+  host:
+    strategy:
+      fail-fast: false
+      matrix:
+        version: ['0.2.2-rc.5', '0.3.0-rc.3']
+    env:
+      DSH_HOST_VERSION: ${{ matrix.version }}
     runs-on: ubuntu-latest
     timeout-minutes: 15
     steps:
