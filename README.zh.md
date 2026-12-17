@@ -67,16 +67,18 @@ https://github.com/user-attachments/assets/e81dfa36-5d93-4efb-8c67-015a5e4d2179
 </tr>
 </table>
 
-从 npm 安装已编译的插件包：
+本分支已适配 DSH Web `0.3.0-rc.3` 和 `0.2.2-rc.5`。npm 上的 `0.1.0` 尚未包含这些修复。请在本仓库根目录构建并安装。
 
 ```sh
-npx --yes @deepseek-ai/dsh@latest plugin --profile web add @a1exsun/dsh-council@0.1.0
-npx --yes @deepseek-ai/dsh@latest web
+pnpm install --frozen-lockfile
+npm pack
+npx --yes @deepseek-ai/dsh@0.3.0-rc.3 plugin --profile web add ./a1exsun-dsh-council-0.1.1.tgz
+npx --yes @deepseek-ai/dsh@0.3.0-rc.3 web
 ```
 
-<blockquote><p>如果 DSH Web 已在运行，请重启。</p></blockquote>
+使用旧版时，将两条命令中的宿主版本都替换为 `0.2.2-rc.5`。安装后请重启 DSH Web。仅支持使用全新上下文创建本地代理的 provider，例如默认的 `spawn`。
 
-无需克隆源码或编译。开发环境设置请参阅[贡献指南](CONTRIBUTING.md)。
+待 `0.1.1` 发布后，可将上述本地压缩包路径替换为 `@a1exsun/dsh-council@0.1.1`，跳过本地构建。
 
 ## 使用
 

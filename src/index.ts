@@ -194,27 +194,57 @@ async function settleRun(run: SubagentActivation, signal: AbortSignal): Promise<
   }
 }
 
-/**
- * Names of the tools a child currently sees. DSH 0.2.2 exposes
- * `tools.definitions(scope)`; the 0.2.3 prereleases rename it to
- * `tools.getAll(scope)`. Unknown shapes yield no names (the guard still applies).
- */
-function visibleToolNames(agent: Agent): string[] {
-  try {
-    const tools = agent.ctx.tools as unknown as {
-      definitions?: (scope: Agent) => Iterable<{ name: string }>
-      getAll?: (scope: Agent) => Iterable<{ name: string }>
+// Structural boundary for the 0.3 root registry, absent from the 0.2 SDK.
+interface ToolSource {
+  get(name: string, scope?: Agent): { name: string } | undefined
+  getAll(scope?: Agent): readonly { name: string }[]
+}
+
+interface RootTools extends ToolSource {
+  setRoot(root: ToolSource & {
+    include(source: ToolSource): () => void
+    register(): never
+  }): void
+}
+
+function hasRoot(tools: unknown): tools is RootTools {
+  return typeof (tools as Partial<RootTools> | undefined)?.setRoot === 'function'
+}
+
+function limitTools(agent: Agent, allowed: ReadonlySet<string>): void {
+  const tools = agent.ctx.tools as unknown as RootTools | {
+    definitions(scope: Agent): readonly { name: string }[]
+    restrict(filter: { deny: string[] }): void
+  }
+  if (hasRoot(tools)) {
+    // Intersect with the preset's visible names before selecting a child root.
+    // Read live registrations through include(), never recurse into ctx.tools.
+    const admitted = new Set(tools.getAll(agent).map(tool => tool.name).filter(name => allowed.has(name)))
+    let source: ToolSource | undefined
+    tools.setRoot({
+      include(registry) {
+        if (source) throw new Error('Council root already initialized')
+        source = registry
+        return () => { source = undefined }
+      },
+      register() { throw new Error('Register through the scoped tools service') },
+      get: (name, scope) => admitted.has(name) ? source?.get(name, scope) : undefined,
+      getAll: scope => source?.getAll(scope).filter(tool => admitted.has(tool.name)) ?? [],
+    })
+    return
+  }
+  // 0.2 restrictions only accept global names. Local calls still hit the guard.
+  for (const tool of tools.definitions(agent)) {
+    if (allowed.has(tool.name)) continue
+    try {
+      tools.restrict({ deny: [tool.name] })
+    } catch (error) {
+      if (!(error instanceof Error && error.message.includes('unknown global tool'))) throw error
     }
-    const list = typeof tools.definitions === 'function'
-      ? tools.definitions(agent)
-      : typeof tools.getAll === 'function' ? tools.getAll(agent) : []
-    return Array.from(list, tool => tool.name)
-  } catch {
-    return []
   }
 }
 
-function runtimeFor(ctx: Context, parent: Agent, config: Config, copy: CouncilCopy, childStarts: AsyncLocalStorage<ChildStart>): CouncilRuntime {
+function runtimeFor(ctx: Context, provider: ReturnType<Context['subagents']['getProvider']>, parent: Agent, config: Config, copy: CouncilCopy, childStarts: AsyncLocalStorage<ChildStart>): CouncilRuntime {
   return {
     discover: signal => discover(ctx, signal, config.childTimeoutMs, copy),
     async ask(questions, signal) {
@@ -227,6 +257,10 @@ function runtimeFor(ctx: Context, parent: Agent, config: Config, copy: CouncilCo
     },
     async runChild(request: ChildRequest) {
       request.signal.throwIfAborted()
+      // The provider can be replaced while the picker is open.
+      if (ctx.subagents.getProvider(config.subagentProvider) !== provider) {
+        throw new Error(copy.providerCapabilities(config.subagentProvider))
+      }
       // DSH 0.2.x: `start()` is provider-internal; callers use managed activations.
       // Persona and tool filtering are no longer start options, so the
       // `agent/created` listener below installs them in the child's own scope.
@@ -270,13 +304,18 @@ async function executeCouncil(
     if (provider === undefined) {
       throw new Error(copy.providerMissing(config.subagentProvider))
     }
-    if (provider.inheritsParentContext
+    // External start-only providers bypass the local agent/created isolation hooks.
+    const local = hasRoot(ctx.tools)
+      ? 'continuable' in provider && provider.continuable === true
+      : 'prepareContinuable' in provider && typeof provider.prepareContinuable === 'function'
+    if (!local
+      || provider.inheritsParentContext !== false
       || !provider.capabilities.agentOptions
       || !provider.capabilities.outputSchema) {
       throw new Error(copy.providerCapabilities(config.subagentProvider))
     }
     const council = await runCouncil(
-      runtimeFor(ctx, invocation.agent, config, copy, childStarts),
+      runtimeFor(ctx, provider, invocation.agent, config, copy, childStarts),
       config,
       signal,
       copy,
@@ -342,14 +381,7 @@ export function apply(ctx: Context, config: Config): void {
       text: start.request.persona,
       interpolate: false,
     })
-    for (const toolName of visibleToolNames(agent)) {
-      if (allowed.has(toolName)) continue
-      try {
-        agent.ctx.tools.restrict({ deny: [toolName] })
-      } catch {
-        // Scope-local registrations cannot be restricted; the guard above denies them.
-      }
-    }
+    limitTools(agent, allowed)
   }, { global: true })
   // A root listener is required: preset-scoped listeners added after Agent
   // creation do not join the already-mounted pre-step chain.

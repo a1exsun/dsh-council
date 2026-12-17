@@ -22,10 +22,10 @@ Release source: `5b6b87d0df0ab580b67ca1e00a48fa3a5e722e73`; [all CI jobs passed]
 | Validation | Duplicate selection IDs and blank evidence fields were accepted. | Reject malformed selections and whitespace-only evidence. |
 | Diagnostics | Empty answers and stopped reviewers were reported misleadingly. | Distinguish empty text, invalid structures, stop reasons, and deadlines. |
 | Configuration | Oversized timers could overflow into near-immediate timeouts. | Validate positive integers and the platform timer range at startup. |
-| Packaging | Runtime and declaration imports lacked host peer declarations. | Declare Cordis, DSH LLM, and DSH tools peers; test a packed installation. |
+| Packaging | Runtime and declaration imports lacked host peer declarations. | Declare Cordis, DSH LLM, system prompt, and tools peers; test a packed installation. |
 | Real host prompts | Prompt/skill injection could turn a marker-only retention turn into a model request. | Short-circuit marker-only turns before synthetic prompt assembly. |
-| Real host tools | Child-local delegation tools survived DSH's inherited-tool filter. | Install a child-specific execution guard and native prompt-tool filter during creation. |
-| Provider semantics | A context-inheriting provider could defeat independent answers. | Reject providers that inherit parent history or cannot select model routes. |
+| Real host tools | Child-local delegation tools survived DSH's inherited-tool filter. | Guard dispatch on both hosts. On 0.3 filter declarations and lookup through a child root. On 0.2 restrict global names and deny local calls at dispatch, since local registrations may still be declared. |
+| Provider semantics | A context-inheriting provider could defeat independent answers. | Require a local backend, fresh context, model selection and structured output. |
 
 ## Verification
 
@@ -33,9 +33,9 @@ Release source: `5b6b87d0df0ab580b67ca1e00a48fa3a5e722e73`; [all CI jobs passed]
 - Type checking and production build: `pnpm check`.
 - Local coverage after the review: 62 tests; 98.1% lines, 90.58% branches. Coverage thresholds are lower bounds, not claims that untested behavior is correct.
 - Peer dependency validation: `pnpm peers check`.
-- Packed integration: `pnpm test:host` installs the scoped tarball through `dsh plugin --profile web add` in a disposable home and checks automatic bundle activation. The runtime checks cover two complete councils, eight child model requests, eight denied out-of-scope tool probes, and two cold session reloads: a blank English session, an existing Chinese conversation, structured submission, parent-history isolation, and model-free retention. The README configuration example is applied in the actual host.
+- Packed integration: `pnpm test:host` installs the scoped tarball through `dsh plugin --profile web add` in a disposable home and checks automatic bundle activation. The runtime checks cover two complete councils, eight child model requests, eight denied inherited and eight denied local tool probes, localized roles, and two cold session reloads: a blank English session, an existing Chinese conversation, structured submission, parent-history isolation, and model-free retention. The README configuration example is applied in the actual host.
 - Provider responses in the host test are deterministic fixtures. This does not certify live API availability, benchmark performance, model quality, or adherence to the advisory Web-call budget.
-- GitHub Actions checks Node.js 22 and 24 and includes a separate latest-DSH integration job. CI runs on pushes and pull requests; local checks do not imply a hosted CI run has passed.
+- GitHub Actions checks Node.js 22 and 24 and includes a pinned DSH integration matrix. CI runs on pushes and pull requests; local checks do not imply a hosted CI run has passed.
 
 ## Before publishing
 
@@ -57,4 +57,4 @@ npm publish --access public
 
 The `prepack` script builds `lib/` before packing or publishing. Registry installations use that prebuilt output and do not run a plugin build. `publishConfig` selects the public npm registry and public visibility. CI validates changes without publishing automatically.
 
-SDK dependencies record a tested snapshot, while the host integration test resolves npm `latest` each time. Web is the supported interactive entry point; a bare headless profile does not register the sidebar metadata projection used for new-session retention.
+SDK dependencies record a tested snapshot, while the host integration test runs against `0.2.2-rc.5` and `0.3.0-rc.3` in CI. Web is the supported interactive entry point; a bare headless profile does not register the sidebar metadata projection used for new-session retention.

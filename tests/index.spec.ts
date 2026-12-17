@@ -56,7 +56,9 @@ type TestAgent = Agent & {
 
 function harness(
   ask = async () => pickerAnswers,
-  provider: { capabilities: { agentOptions: boolean; agentPreset: boolean; outputSchema: boolean; depthLimit: boolean } } | null = {
+  provider: { inheritsParentContext: boolean; prepareContinuable?: () => void; start?: () => void; capabilities: { agentOptions: boolean; agentPreset: boolean; outputSchema: boolean; depthLimit: boolean } } | null = {
+    inheritsParentContext: false,
+    prepareContinuable() {},
     capabilities: { agentOptions: true, agentPreset: true, outputSchema: true, depthLimit: true },
   },
   initialLocale: 'en' | 'zh' = 'en',
@@ -266,6 +268,7 @@ describe('DSH command integration', () => {
     expect(test.guards).toHaveLength(4)
     for (const guard of test.guards) {
       expect(guard({ name: 'subagent' })).toContain('Council participants')
+      expect(guard({ name: 'cua_run_code' })).toContain('Council participants')
       expect(guard({ name: 'shell' })).toContain('Council participants')
       expect(guard({ name: 'web_search' })).toBeUndefined()
     }
@@ -275,6 +278,39 @@ describe('DSH command integration', () => {
     expect(test.restrictions.flat()).not.toContain('web_fetch')
     expect(test.personas).toHaveLength(4)
     expect(test.personas.every(persona => persona.trim() !== '')).toBe(true)
+  })
+
+  it('rejects start-only providers before asking for models', async () => {
+    let asked = false
+    const test = harness(async () => { asked = true; return pickerAnswers }, {
+      inheritsParentContext: false,
+      start() {},
+      capabilities: { agentOptions: true, agentPreset: true, outputSchema: true, depthLimit: true },
+    })
+    const result = await test.command()?.handler(invocation())
+    expect(result?.kind).toBe('error')
+    expect(result?.text).toContain('local agent')
+    expect(asked).toBe(false)
+    expect(test.childRequests).toHaveLength(0)
+  })
+
+  it('refuses a replacement provider between selection and activation', async () => {
+    const test = harness(async () => {
+      test.ctx.subagents.getProvider = () => undefined
+      return pickerAnswers
+    })
+    const result = await test.command()?.handler(invocation())
+    expect(result?.kind).toBe('error')
+    expect(test.childRequests).toHaveLength(0)
+  })
+
+  it('does not accept a legacy local marker on a root-registry host', async () => {
+    const test = harness()
+    Object.assign(test.ctx, { tools: { setRoot() {} } })
+    const result = await test.command()?.handler(invocation())
+    expect(result?.kind).toBe('error')
+    expect(result?.text).toContain('local agent')
+    expect(test.childRequests).toHaveLength(0)
   })
 
   it('registers during boot and reports a missing runtime provider only when invoked', async () => {
@@ -364,7 +400,7 @@ describe('DSH command integration', () => {
 
   it('returns a localized command error when the projection is missing', async () => {
     const test = harness(undefined, undefined, 'zh')
-    test.ctx.sessionProjections.snapshot = () => ({ asOfSeq: -1, values: {} })
+    test.ctx.sessionProjections.snapshot = () => ({ asOfSeq: -1, values: {}, meta: {} })
     expect(await test.command()?.handler(invocation())).toEqual({
       kind: 'error', text: '议会失败：DSH 会话元数据不可用。',
     })

@@ -67,16 +67,18 @@ Install [DeepSeek Harness (dsh)](https://www.deepseek.com/harness/) by following
 </tr>
 </table>
 
-Install the prebuilt package from npm:
+This checkout targets DSH Web `0.3.0-rc.3` and `0.2.2-rc.5`. The published `0.1.0` package predates these fixes. Build and install from the repository root.
 
 ```sh
-npx --yes @deepseek-ai/dsh@latest plugin --profile web add @a1exsun/dsh-council@0.1.0
-npx --yes @deepseek-ai/dsh@latest web
+pnpm install --frozen-lockfile
+npm pack
+npx --yes @deepseek-ai/dsh@0.3.0-rc.3 plugin --profile web add ./a1exsun-dsh-council-0.1.1.tgz
+npx --yes @deepseek-ai/dsh@0.3.0-rc.3 web
 ```
 
-<blockquote><p>Restart DSH Web if it is already running.</p></blockquote>
+For the older host, use `0.2.2-rc.5` in both commands. Restart DSH Web after installation. Providers must create local agents with fresh context, as the default `spawn` does.
 
-No source checkout or compilation is required. See [Contributing](CONTRIBUTING.md) for development setup.
+Once `0.1.1` is published, skip the build and replace the tarball path with `@a1exsun/dsh-council@0.1.1`.
 
 ## Usage
 

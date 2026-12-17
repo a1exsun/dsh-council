@@ -144,7 +144,7 @@ const en: CouncilCopy = {
   duplicateModel: role => `${role} cannot contain duplicate models.`,
   unavailableCatalogs: providers => `These provider catalogs could not be read and are unavailable for selection: ${providers.join(', ')}`,
   providerMissing: provider => `subagent provider "${provider}" is not registered`,
-  providerCapabilities: provider => `subagent provider "${provider}" must use fresh context and support model selection and structured output`,
+  providerCapabilities: provider => `subagent provider "${provider}" must create a local agent with fresh context and support model selection and structured output`,
   childStopped: reason => `child stopped with ${reason}`,
   failed: reason => `Council failed: ${reason}`,
   averageRank: (value, votes) => `average rank ${value.toFixed(2)}, ${votes} vote${votes === 1 ? '' : 's'}`,
@@ -241,7 +241,7 @@ const zh: CouncilCopy = {
   duplicateModel: role => `${role}不能包含重复模型。`,
   unavailableCatalogs: providers => `以下 provider 目录读取失败，未列入选择：${providers.join('、')}`,
   providerMissing: provider => `子代理 provider“${provider}”尚未注册`,
-  providerCapabilities: provider => `子代理 provider“${provider}”必须使用全新上下文，并支持模型选择和结构化输出`,
+  providerCapabilities: provider => `子代理 provider“${provider}”必须创建使用全新上下文的本地代理，并支持模型选择和结构化输出`,
   childStopped: reason => `子代理以 ${{
     completed: '已完成',
     aborted: '已中止',
